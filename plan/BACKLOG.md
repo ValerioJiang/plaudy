@@ -15,6 +15,7 @@ One row per story. Code lives in `handy/`; specs in `plan/stories/`.
 | DATA-002 | Full-text index: FTS5 trigram over titles, transcripts, segments; app + MCP search use it, LIKE fallback | self-reported (2026-11-04; same results as LIKE; 1 000 meeting-hours: 17-30 s down to 0.1-99 ms) | PO session, Opus-class | DATA-001 (migration order) | WIN-SENSE-001 (shared tree) |
 | EVAL-W01 | Real-meeting validation on Windows: 3 Teams + 2 Meet calls (IT, EN, mixed), alignment, speaker counts, bleed, auto-capture; numbers in `docs/adlc/EVAL.md` | proposed | Sonnet 5.5 high | WIN-CAP-001, WIN-CAP-003, WIN-SENSE-001, WIN-BUILD-001, DIAR-W01 | — |
 | WIN-CAP-002 | Per-process loopback (`ActivateAudioInterfaceAsync` PROCESS_LOOPBACK) targeting the process the sensor saw; falls back to device loopback | proposed | Opus 5.5 high | EVAL-W01 | — |
+| ROOM-001 | In-room meetings: diarize the mic track when no other track carries audio (today every mic voice is "Me") | self-reported (2026-12-01; Windows 402 green; macOS run + live in-room run pending) | Opus 5.5 high | DIAR-W01 | — |
 | PROF-001 | Cross-meeting voice profiles: name a speaker once, recognise them next time (embeddings from the sherpa path or a dedicated embedding model) | proposed | Opus 5.5 high | EVAL-W01 | — |
 
 Status runs: `proposed` -> `spec'd` -> `running` -> `self-reported` -> `verified` ->

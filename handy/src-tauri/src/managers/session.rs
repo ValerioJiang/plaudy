@@ -1080,7 +1080,16 @@ fn transcribe_tracks(
     let mut track_segments: Vec<Vec<TimedSegment>> = Vec::new();
     let mut any_error = false;
 
-    for track in archived {
+    // ROOM-001: which tracks carry audible audio. Only needed when a mic track has to be
+    // classified, and computed by streaming each PCM from disk, so finalize still holds ONE
+    // decoded track at a time.
+    let audible: Vec<bool> = if archived.iter().any(|t| matches!(t.source, Source::Mic)) {
+        archived.iter().map(|t| pcm_is_audible(&t.pcm)).collect()
+    } else {
+        Vec::new()
+    };
+
+    for (i, track) in archived.iter().enumerate() {
         let samples = match read_pcm_i16(&track.pcm) {
             Ok(raw) => raw,
             Err(e) => {
@@ -1094,11 +1103,18 @@ fn transcribe_tracks(
             }
         };
 
-        // A mic track is a single known voice ("Me") — the dual-session mic AND a solo mic
-        // recording alike — so it is labelled, never diarized: a 90-min solo dictation must not
-        // pay sherpa's whole-track diarization cost for one known speaker (C2). Everything else
-        // (system audio) is diarized. Diarize before transcription consumes `samples`.
-        let label_as_me = matches!(track.source, Source::Mic);
+        // A mic track is labelled "Me" only when another track carries audible audio — a call,
+        // where the mic is one known person and the others arrive through the system track.
+        // When nothing else is audible (a solo mic session, or a dual session whose loopback
+        // recorded only silence fill), everyone in the room reached Plaudy through the mic, so
+        // it is diarized like a system track (ROOM-001, PO decision 2026-12-01 — this also
+        // reverses C2's "never diarize a solo mic": Sortformer runs at ~10x real time).
+        // Diarize before transcription consumes `samples`.
+        let label_as_me = matches!(track.source, Source::Mic)
+            && audible
+                .iter()
+                .enumerate()
+                .any(|(j, &heard)| j != i && heard);
         let turns = if label_as_me {
             Vec::new()
         } else {
@@ -1297,6 +1313,54 @@ fn stream_mix_to_wav(tracks: &[ArchivedTrack], wav_path: &Path) -> Result<()> {
     }
     writer.finalize()?;
     Ok(())
+}
+
+/// Whether a session PCM holds any audible audio: at least one 30 ms frame whose RMS clears
+/// [`ActivityTap::LOUD_RMS`], the same floor auto-capture uses to tell "audio playing" from
+/// silence. A Windows loopback track with nothing playing is pure zero fill (WIN-CAP-001), so it
+/// reads as not audible. Streams the file in a fixed window and stops at the first loud frame —
+/// never decodes the whole track. An unreadable file counts as audible, so a read error keeps
+/// today's "mic is Me" behaviour instead of guessing (ROOM-001).
+fn pcm_is_audible(path: &Path) -> bool {
+    use crate::audio_toolkit::constants::WHISPER_SAMPLE_RATE;
+    use std::io::{BufReader, Read};
+
+    let frame_samples = (WHISPER_SAMPLE_RATE as usize * 30 / 1000).max(1);
+    let floor_sq = ActivityTap::LOUD_RMS * ActivityTap::LOUD_RMS;
+
+    let Ok(file) = File::open(path) else {
+        return true;
+    };
+    let mut reader = BufReader::new(file);
+    let mut buf = vec![0u8; frame_samples * 2];
+    loop {
+        // Fill one whole frame (short reads are normal); a final partial frame is judged as is.
+        let mut filled = 0;
+        while filled < buf.len() {
+            match reader.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(_) => return true,
+            }
+        }
+        let n = filled / 2;
+        if n == 0 {
+            return false;
+        }
+        let sum_sq: f32 = buf[..n * 2]
+            .chunks_exact(2)
+            .map(|b| {
+                let s = i16::from_le_bytes([b[0], b[1]]) as f32 / i16::MAX as f32;
+                s * s
+            })
+            .sum();
+        if sum_sq / n as f32 > floor_sq {
+            return true;
+        }
+        if filled < buf.len() {
+            return false;
+        }
+    }
 }
 
 /// Decode a raw little-endian i16 PCM file to normalised f32. A dangling odd byte
@@ -2142,6 +2206,99 @@ mod tests {
             labels.contains(&None),
             "the system track is diarized (no-model diarizer → unknown speaker)"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn room_001_dual_session_with_silent_system_diarizes_the_mic() {
+        // An in-room meeting on Windows: the loopback track is pure zero fill, everyone spoke
+        // into the mic. The mic must be diarized, not collapsed into one "Me".
+        let dir = scratch("room-silent-system");
+        let tracks = vec![
+            archived(&dir, "a.mic.session.pcm", Source::Mic, &[1000; 960], 0),
+            archived(
+                &dir,
+                "a.system.session.pcm",
+                Source::SystemAudio,
+                &[0; 960],
+                0,
+            ),
+        ];
+        let tm = StubTranscriber::with_script(vec![
+            Ok((
+                "voices in the room".into(),
+                vec![asr_seg(0, 500, "voices in the room")],
+            )),
+            Ok((String::new(), Vec::new())),
+        ]);
+        let sink = RecordingSink::default();
+
+        persist_session(
+            &tm,
+            &sink,
+            &no_model_diarizer(),
+            &tracks,
+            &dir.join("a.wav"),
+        )
+        .unwrap();
+
+        assert_eq!(sink.pending.lock().unwrap()[0].1, EntrySource::Meeting);
+        let segs = sink.segments.lock().unwrap();
+        assert!(!segs[0].is_empty());
+        assert!(
+            segs[0]
+                .iter()
+                .all(|s| s.speaker_label.as_deref() != Some(MIC_LABEL)),
+            "no mic segment may be labelled Me when the system track is silent"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn room_001_solo_mic_session_is_diarized() {
+        let dir = scratch("room-solo-mic");
+        let tracks = vec![archived(
+            &dir,
+            "a.mic.session.pcm",
+            Source::Mic,
+            &[1000; 960],
+            0,
+        )];
+        let tm = StubTranscriber::with_script(vec![Ok((
+            "two of us".into(),
+            vec![asr_seg(0, 500, "two of us")],
+        ))]);
+
+        let (track_segments, _, _) = transcribe_tracks(&tm, &no_model_diarizer(), &tracks);
+
+        assert_eq!(track_segments[0].len(), 1);
+        assert_eq!(
+            track_segments[0][0].speaker_label, None,
+            "a solo mic goes through the diarizer (no-model → unknown speaker), not the Me label"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn room_001_pcm_is_audible_thresholds() {
+        let dir = scratch("room-audible");
+        let check = |name: &str, samples: &[i16]| {
+            let p = dir.join(name);
+            write_pcm(&p, samples);
+            pcm_is_audible(&p)
+        };
+        // Silence fill, an empty file and a low noise floor (~0.0015 RMS < 0.005) are silent.
+        assert!(!check("zeros.pcm", &[0; 4800]));
+        assert!(!check("empty.pcm", &[]));
+        assert!(!check("noise.pcm", &[50, -50].repeat(2400)));
+        // Speech level (~0.03 RMS), anywhere in the track — here only in the last frame.
+        let mut late = vec![0i16; 4800];
+        late.extend([1000i16, -1000].repeat(240));
+        assert!(check("late-speech.pcm", &late));
+        // A partial final frame still counts.
+        assert!(check("short.pcm", &[1000; 8]));
+        // Unreadable → audible, so the caller keeps today's Me labelling.
+        assert!(pcm_is_audible(&dir.join("does-not-exist.pcm")));
         let _ = fs::remove_dir_all(&dir);
     }
 
